@@ -581,6 +581,45 @@ test("propertyNames rejects keys the object parse would drop or synthesize", () 
   expect(withDefault.parse({})).toEqual({ AB: "x" });
 });
 
+test("minProperties and maxProperties validate raw object key count", () => {
+  const schema = fromJSONSchema({
+    type: "object",
+    properties: { a: { type: "string" }, b: { type: "number" } },
+    minProperties: 1,
+    maxProperties: 2,
+  });
+
+  expect(() => schema.parse({})).toThrow();
+  expect(schema.parse({ a: "x" })).toEqual({ a: "x" });
+  expect(schema.parse({ a: "x", b: 1 })).toEqual({ a: "x", b: 1 });
+  expect(() => schema.parse({ a: "x", b: 1, c: true })).toThrow();
+
+  // A property `default` adds a key that was never in the instance.
+  const withDefault = fromJSONSchema({
+    type: "object",
+    properties: { a: { type: "string", default: "x" } },
+    minProperties: 1,
+  });
+  expect(() => withDefault.parse({})).toThrow();
+
+  // An object parse strips `__proto__`, so the guard has to see the raw input.
+  expect(fromJSONSchema({ type: "object", minProperties: 1 }).parse(JSON.parse('{"__proto__":1}'))).toEqual({});
+});
+
+test("minProperties and maxProperties survive a toJSONSchema round trip", () => {
+  const roundTripped = z.toJSONSchema(
+    fromJSONSchema({
+      type: "object",
+      properties: { a: { type: "string" } },
+      minProperties: 1,
+      maxProperties: 2,
+    })
+  ) as Record<string, unknown>;
+
+  expect(roundTripped.minProperties).toBe(1);
+  expect(roundTripped.maxProperties).toBe(2);
+});
+
 test("propertyNames subschema without a type still constrains keys", () => {
   const schema = fromJSONSchema({
     type: "object",

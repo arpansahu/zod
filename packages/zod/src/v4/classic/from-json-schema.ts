@@ -155,29 +155,62 @@ function resolveRef(ref: string, ctx: ConversionContext): JSONSchema.JSONSchema 
 }
 
 /**
- * Rejects every own key that fails `keySchema`, before `objectSchema` runs. The
- * guard has to see the raw input: an object parse drops `__proto__` and can add
- * keys from a property `default`, so its output is not the set of names the
- * instance actually carried.
+ * Applies object-level guards before `objectSchema` runs. The guard has to see
+ * the raw input: an object parse drops `__proto__` and can add keys from a
+ * property `default`, so its output is not the set of names the instance
+ * actually carried.
  */
-function checkPropertyNames(objectSchema: ZodType, keySchema: ZodType): ZodType {
+function checkObjectGuards(
+  objectSchema: ZodType,
+  guards: {
+    keySchema?: ZodType;
+    minProperties?: number;
+    maxProperties?: number;
+  }
+): ZodType {
   // An identity transform, not z.any(), so `toJSONSchema` reports the object on both the input and the output side of the pipe.
   const guard = z
     .transform((value: unknown) => value)
     .check((payload) => {
       const value = payload.value;
       if (typeof value !== "object" || value === null || Array.isArray(value)) return;
-      for (const key of Object.getOwnPropertyNames(value)) {
-        const result = keySchema.safeParse(key);
-        if (result.success) continue;
+
+      const keys = Object.getOwnPropertyNames(value);
+      if (guards.minProperties !== undefined && keys.length < guards.minProperties) {
         payload.issues.push({
-          code: "invalid_key",
-          origin: "record",
-          issues: result.error.issues,
-          input: key,
-          path: [key],
+          code: "too_small",
+          origin: "object",
+          minimum: guards.minProperties,
+          inclusive: true,
+          input: value,
+          inst: objectSchema,
           continue: true,
         });
+      }
+      if (guards.maxProperties !== undefined && keys.length > guards.maxProperties) {
+        payload.issues.push({
+          code: "too_big",
+          origin: "object",
+          maximum: guards.maxProperties,
+          inclusive: true,
+          input: value,
+          inst: objectSchema,
+          continue: true,
+        });
+      }
+      if (guards.keySchema) {
+        for (const key of keys) {
+          const result = guards.keySchema.safeParse(key);
+          if (result.success) continue;
+          payload.issues.push({
+            code: "invalid_key",
+            origin: "record",
+            issues: result.error.issues,
+            input: key,
+            path: [key],
+            continue: true,
+          });
+        }
       }
     });
   return guard.pipe(objectSchema);
@@ -519,13 +552,23 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
       }
 
       // propertyNames constrains key *names* only, and says nothing about which keys are required or how their values validate. Layering it on top of the result keeps properties/patternProperties/additionalProperties composing underneath. `true` allows every name, so it needs no guard.
-      if (schema.propertyNames !== undefined && schema.propertyNames !== true) {
-        // Keys are always strings, so a propertyNames subschema that omits `type` still constrains them — without this it would convert to z.any().
-        const keyJSONSchema =
-          typeof schema.propertyNames === "object" && schema.propertyNames.type === undefined
+      const keyJSONSchema =
+        schema.propertyNames !== undefined && schema.propertyNames !== true
+          ? // Keys are always strings, so a propertyNames subschema that omits `type` still constrains them — without this it would convert to z.any().
+            typeof schema.propertyNames === "object" && schema.propertyNames.type === undefined
             ? { type: "string", ...schema.propertyNames }
-            : schema.propertyNames;
-        zodSchema = checkPropertyNames(zodSchema, convertSchema(keyJSONSchema as JSONSchema.JSONSchema, ctx));
+            : schema.propertyNames
+          : undefined;
+      if (
+        keyJSONSchema !== undefined ||
+        typeof schema.minProperties === "number" ||
+        typeof schema.maxProperties === "number"
+      ) {
+        const guards: { keySchema?: ZodType; minProperties?: number; maxProperties?: number } = {};
+        if (keyJSONSchema !== undefined) guards.keySchema = convertSchema(keyJSONSchema as JSONSchema.JSONSchema, ctx);
+        if (typeof schema.minProperties === "number") guards.minProperties = schema.minProperties;
+        if (typeof schema.maxProperties === "number") guards.maxProperties = schema.maxProperties;
+        zodSchema = checkObjectGuards(zodSchema, guards);
       }
       break;
     }
@@ -669,6 +712,12 @@ function convertSchema(schema: JSONSchema.JSONSchema | boolean, ctx: ConversionC
   // `propertyNames` is enforced by a key guard, which `toJSONSchema` cannot infer, so the original keyword is carried as metadata to keep the round-trip lossless. Only where it was actually applied: on any other type it is inert, and on a `$ref` the metadata would land on the target every reference shares.
   if (schema.propertyNames !== undefined && schema.type === "object" && schema.$ref === undefined) {
     extraMeta.propertyNames = schema.propertyNames;
+  }
+  if (typeof schema.minProperties === "number" && schema.type === "object" && schema.$ref === undefined) {
+    extraMeta.minProperties = schema.minProperties;
+  }
+  if (typeof schema.maxProperties === "number" && schema.type === "object" && schema.$ref === undefined) {
+    extraMeta.maxProperties = schema.maxProperties;
   }
 
   for (const key of Object.keys(schema)) {
